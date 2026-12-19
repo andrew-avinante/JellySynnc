@@ -17,12 +17,15 @@ import (
 )
 
 type inventory struct {
-	byGroup  map[int]db.SyncedItem
-	used     stringSet
-	blocked  map[int]bool
-	renamed  map[int]string
-	verified map[int]string
-	problems []error
+	byGroup    map[int]db.SyncedItem
+	used       stringSet
+	blocked    map[int]bool
+	renamed    map[int]string
+	verified   map[int]string
+	problems   []error
+	claims     map[string][]db.SyncedItem
+	duplicates map[int][]db.SyncedItem
+	owners     map[string]int
 	// A tracked path must still belong to a configured output directory.
 	roots map[string]string
 }
@@ -31,9 +34,19 @@ func digest(content string) string { return fmt.Sprintf("%x", sha256.Sum256([]by
 
 type sourceKey struct{ remote, id, res string }
 
-func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*inventory, error) {
-	state := &inventory{renamed: map[int]string{}, byGroup: map[int]db.SyncedItem{}, used: newStringSet(), blocked: map[int]bool{}, roots: map[string]string{}, verified: map[int]string{}}
-	paths := map[string]db.SyncedItem{}
+func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem, presence remoteIndex) (*inventory, error) {
+	state := &inventory{
+		byGroup:    make(map[int]db.SyncedItem),
+		used:       newStringSet(),
+		blocked:    make(map[int]bool),
+		renamed:    make(map[int]string),
+		verified:   make(map[int]string),
+		claims:     make(map[string][]db.SyncedItem),
+		duplicates: make(map[int][]db.SyncedItem),
+		owners:     make(map[string]int),
+		roots:      make(map[string]string),
+	}
+
 	sources := map[sourceKey]int{}
 	aliases := map[candidateKey]int{}
 	urls := map[string]map[string]int{}
@@ -65,10 +78,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 	}
 	for _, row := range rows {
 		path := filepath.Clean(row.StrmPath)
-		if _, exists := paths[path]; exists {
-			return nil, fmt.Errorf("multiple rows claim %s", path)
-		}
-		paths[path] = row
+		state.claims[path] = append(state.claims[path], row)
 		for _, remote := range s.cfg.Remotes {
 			if remote.ID != row.RemoteID {
 				continue
@@ -81,6 +91,16 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 				}
 			}
 		}
+	}
+	for path, claims := range state.claims {
+		if len(claims) < 2 {
+			continue
+		}
+		for _, row := range claims {
+			// A stale claimant must never delete a shared file.
+			state.used.add(row.ID)
+		}
+		slog.Warn("multiple database rows claim stream", "path", path, "rows", len(claims))
 	}
 	// Scan even when Jellyfin already indexes these streams. A rebuilt DB
 	// needs ownership records before the target coverage check can skip them.
@@ -108,9 +128,24 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 			}
 			content := strings.TrimSpace(string(data))
 			i, matched := index[content]
-			row, tracked := paths[path]
+			claims := state.claims[path]
+			tracked := len(claims) > 0
+			var row db.SyncedItem
+			switch {
+			case len(claims) > 1:
+				if !matched || i < 0 {
+					return nil
+				}
+				row = matchingClaim(claims, groups[i], root, content)
+				if row.ID == "" {
+					state.blocked[i] = true
+					return nil
+				}
+			case tracked:
+				row = claims[0]
+			}
 			if tracked {
-				if state.roots[row.ID] != root {
+				if len(claims) == 1 && state.roots[row.ID] != root {
 					return nil
 				}
 				if row.ContentHash != "" && row.ContentHash != digest(content) {
@@ -132,6 +167,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 					slog.Warn("multiple existing streams for one item; leaving untouched", "path", path)
 					return nil
 				}
+				state.owners[path] = i
 				state.verified[i] = digest(content)
 				row.StrmPath = path
 				state.byGroup[i] = row
@@ -142,6 +178,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 			return nil, fmt.Errorf("scanning streams: %w", err)
 		}
 	}
+	state.resolveSharedPaths(sources, presence)
 	// A moved source or missing file may no longer have a matching URL.
 	for _, row := range rows {
 		if state.used.has(row.ID) || state.roots[row.ID] == "" {
@@ -172,8 +209,109 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 			continue
 		}
 		state.byGroup[i] = row
+		state.owners[filepath.Clean(row.StrmPath)] = i
 	}
 	return state, nil
+}
+
+// An existing URL determines which group keeps a shared path. If the file
+// disappeared, use the first live group in configuration order. Other live
+// groups keep their own tracking rows and receive separate destinations.
+func (state *inventory) resolveSharedPaths(sources map[sourceKey]int, presence remoteIndex) {
+	for path, claims := range state.claims {
+		if len(claims) < 2 {
+			continue
+		}
+		owner, verified := state.owners[path]
+		if !verified && !strmFileMissing(path) {
+			continue
+		}
+		live := make(map[int][]db.SyncedItem)
+		var stale []db.SyncedItem
+		for _, row := range claims {
+			i, ok := sources[sourceKey{row.RemoteID, row.JellyfinItemID, row.Resolution}]
+			if !ok {
+				// A source filtered out by the library settings may still be live.
+				if remote := presence[row.RemoteID]; remote != nil && !remote.jellyfinIDs.has(row.JellyfinItemID) {
+					stale = append(stale, row)
+				}
+				continue
+			}
+			if state.roots[row.ID] == "" {
+				continue
+			}
+			if current, found := state.byGroup[i]; found && filepath.Clean(current.StrmPath) != path {
+				continue
+			}
+			if !verified && (len(live) == 0 || i < owner) {
+				owner = i
+			}
+			live[i] = append(live[i], row)
+		}
+		if len(live) == 0 {
+			continue
+		}
+		state.owners[path] = owner
+		for i, rows := range live {
+			if _, found := state.byGroup[i]; !found {
+				best := rows[0]
+				for _, row := range rows[1:] {
+					if row.ID < best.ID {
+						best = row
+					}
+				}
+				state.byGroup[i] = best
+			}
+			state.duplicates[i] = rows
+		}
+		state.duplicates[owner] = append(state.duplicates[owner], stale...)
+	}
+}
+
+// Pick a repeatable filename that cannot introduce path components from
+// remote identifiers. Never reuse a path reserved by another stream.
+func (state *inventory) alternatePath(path string, c candidate) (string, error) {
+	stem := strings.TrimSuffix(path, ".strm")
+	key := digest(c.Remote.ID + "\x00" + c.Item.JellyfinID + "\x00" + c.Item.Resolution)[:12]
+	for n := 0; ; n++ {
+		suffix := key
+		if n > 0 {
+			suffix = fmt.Sprintf("%s-%d", key, n)
+		}
+		alt := stem + " - " + suffix + ".strm"
+		if _, ok := state.owners[alt]; ok || len(state.claims[alt]) > 0 {
+			continue
+		}
+		_, err := os.Lstat(alt)
+		if errors.Is(err, os.ErrNotExist) {
+			return alt, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
+// Select a claimant only when its source still produces the URL on disk.
+func matchingClaim(claims []db.SyncedItem, group []candidate, root, content string) db.SyncedItem {
+	hash := digest(content)
+	var best db.SyncedItem
+	for _, row := range claims {
+		if row.ContentHash != "" && row.ContentHash != hash {
+			continue
+		}
+		for _, source := range group {
+			if row.RemoteID != source.Remote.ID || row.JellyfinItemID != source.Item.JellyfinID ||
+				row.Resolution != source.Item.Resolution || root != filepath.Clean(source.LibraryMapping.LocalPath) {
+				continue
+			}
+			url, err := strm.BuildURL(source.Item.FilePath, source.Remote)
+			if err == nil && url == content && (best.ID == "" || row.ID < best.ID) {
+				best = row
+			}
+		}
+	}
+	return best
 }
 
 func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *TargetIndex, multi multiResolutionSet, state *inventory, complete bool) (int, error) {
@@ -230,7 +368,7 @@ func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *
 		winner := s.pickWinner(valid)
 		// During adoption preserve the exact live URL, even when another
 		// source is preferred. A future sync may then repoint it safely.
-		if row.ContentHash == "" && state.verified[i] != "" {
+		if (row.ContentHash == "" || len(state.duplicates[i]) > 0) && state.verified[i] != "" {
 			for _, c := range valid {
 				url, _ := strm.BuildURL(c.Item.FilePath, c.Remote)
 				if digest(url) == state.verified[i] {
@@ -256,6 +394,28 @@ func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *
 				continue
 			}
 		}
+		path = filepath.Clean(path)
+		owner, reserved := state.owners[path]
+		if !reserved && len(state.claims[path]) > 1 {
+			continue
+		}
+		if reserved && owner != i {
+			if !complete {
+				continue
+			}
+			alternate, err := state.alternatePath(path, winner)
+			if err != nil {
+				problems = append(problems, err)
+				continue
+			}
+			path = alternate
+			exists = false
+		}
+		state.owners[path] = i
+		// A shared path missing at scan time must be created exclusively.
+		if len(state.claims[path]) > 1 && state.verified[i] == "" {
+			exists = false
+		}
 		changed, err := s.saveStream(winner, row, path, exists, state.verified[i])
 		if err != nil {
 			problems = append(problems, fmt.Errorf("%s: %w", path, err))
@@ -263,6 +423,14 @@ func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *
 		}
 		if changed {
 			added++
+		}
+		for _, duplicate := range state.duplicates[i] {
+			if duplicate.ID == row.ID {
+				continue
+			}
+			if err := db.DeleteSyncedItem(s.db, duplicate.ID); err != nil {
+				problems = append(problems, fmt.Errorf("removing duplicate tracking row for %s: %w", path, err))
+			}
 		}
 	}
 	return added, errors.Join(problems...)

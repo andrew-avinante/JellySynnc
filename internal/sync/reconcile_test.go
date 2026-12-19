@@ -206,3 +206,169 @@ func TestUnknownTargetDoesNotHideVariants(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateTrackingRows(t *testing.T) {
+	for _, verified := range []bool{true, false} {
+		name := "unverified"
+		if verified {
+			name = "verified"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			item := movie("shared", map[string]string{"Tmdb": "12"})
+			s := fixture(t, root, nil, []jfItem{item})
+			path := filepath.Join(root, "shared.strm")
+			content := "https://a.test/base/Movies/shared.mkv"
+			if !verified {
+				content = "manually edited"
+			}
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate legacy rows left by different remote copies claiming the same path.
+			row := db.SyncedItem{ID: "live", RemoteID: "a", JellyfinItemID: "shared", Resolution: "1080p", ProviderIDs: `{"tmdb":"12"}`, StrmPath: path}
+			if err := db.InsertSyncedItem(s.db, row); err != nil {
+				t.Fatal(err)
+			}
+			stale := row
+			stale.ID, stale.JellyfinItemID, stale.ProviderIDs = "a-stale", "gone", `{"tmdb":"99"}`
+			stale.ContentHash = digest(content)
+			if err := db.InsertSyncedItem(s.db, stale); err != nil {
+				t.Fatal(err)
+			}
+
+			// Unrelated items should still sync, even when ownership is unclear.
+			next := fixture(t, root, nil, []jfItem{item, movie("new", map[string]string{"Tmdb": "13"})})
+			next.db = s.db
+			want := 3
+			if verified {
+				want = 2
+			}
+			for range 2 {
+				rows := runRows(t, next, want)
+				for _, tracked := range rows {
+					if verified && tracked.StrmPath == path && (tracked.ID != row.ID || tracked.ContentHash != digest(content)) {
+						t.Fatalf("wrong row kept: %+v", tracked)
+					}
+				}
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatalf("existing file replaced: %v", err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != content {
+					t.Fatalf("existing content changed: %q, %v", data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestMissingStreamWithDuplicateRows(t *testing.T) {
+	s := fixture(t, t.TempDir(), nil, []jfItem{movie("shared", map[string]string{"Tmdb": "1"})})
+	row := runRows(t, s, 1)[0]
+	row.ID = "duplicate"
+	if err := db.InsertSyncedItem(s.db, row); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(row.StrmPath); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got := runRows(t, s, 1)[0]
+		content, err := os.ReadFile(row.StrmPath)
+		if err != nil || got.StrmPath != row.StrmPath || digest(string(content)) != row.ContentHash {
+			t.Fatalf("missing stream repair: %+v, %q, %v", got, content, err)
+		}
+	}
+}
+
+func TestDistinctItemsSharingFilename(t *testing.T) {
+	for _, scenario := range []string{"fresh", "one tracked", "both tracked", "missing"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			a := movie("shared", map[string]string{"Tmdb": "1"})
+			b := movie("shared", map[string]string{"Tmdb": "2"})
+			s := fixture(t, root, nil, []jfItem{a}, []jfItem{b})
+			original := filepath.Join(root, "shared.strm")
+			if scenario != "fresh" {
+				first := fixture(t, root, nil, []jfItem{a})
+				s.db = first.db
+				row := runRows(t, first, 1)[0]
+				if scenario != "one tracked" {
+					row.ID, row.RemoteID, row.ContentHash, row.ProviderIDs = "live-b", "b", "", `{"tmdb":"2"}`
+					if err := db.InsertSyncedItem(s.db, row); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if scenario == "missing" {
+					if err := os.Remove(original); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			paths := map[string]string{}
+			for range 3 {
+				rows := runRows(t, s, 2)
+				for _, row := range rows {
+					if prev := paths[row.RemoteID]; prev != "" && prev != row.StrmPath {
+						t.Fatalf("path changed from %s to %s", prev, row.StrmPath)
+					}
+					paths[row.RemoteID] = row.StrmPath
+					content, err := os.ReadFile(row.StrmPath)
+					if err != nil || string(content) != "https://"+row.RemoteID+".test/base/Movies/shared.mkv" {
+						t.Fatalf("wrong pointer for %+v: %q %v", row, content, err)
+					}
+					if row.RemoteID == "b" && (scenario == "both tracked" || scenario == "missing") && row.ID != "live-b" {
+						t.Fatalf("lost second row: %+v", row)
+					}
+				}
+				if paths["a"] != original || paths["b"] == "" || paths["b"] == original {
+					t.Fatalf("unexpected paths %v", paths)
+				}
+			}
+		})
+	}
+}
+
+func TestSharedPathDuringPartialScan(t *testing.T) {
+	root := t.TempDir()
+	item := movie("shared", map[string]string{"Tmdb": "1"})
+	s := fixture(t, root, nil, []jfItem{item})
+	row := runRows(t, s, 1)[0]
+	row.ID, row.RemoteID, row.ContentHash = "second", "b", ""
+	if err := db.InsertSyncedItem(s.db, row); err != nil {
+		t.Fatal(err)
+	}
+	next := fixture(t, root, nil, []jfItem{item}, []jfItem{movie("shared", map[string]string{"Tmdb": "2"})})
+	next.db = s.db
+	mapping := &next.cfg.Remotes[1].LibraryMappings[0]
+	mapping.RemoteName = "Unavailable"
+	if err := next.Run(t.Context()); err == nil {
+		t.Fatal("expected partial scan error")
+	}
+	rows, err := db.GetAllSyncedItems(s.db)
+	if err != nil || len(rows) != 2 || rows[0].StrmPath != rows[1].StrmPath {
+		t.Fatalf("claims changed during partial scan: %+v %v", rows, err)
+	}
+
+	mapping.RemoteName = "Movies"
+	occupied := filepath.Join(root, "shared - "+digest("b\x00shared\x001080p")[:12]+".strm")
+	if err := os.WriteFile(occupied, []byte("private"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		rows := runRows(t, next, 2)
+		if rows[0].StrmPath == rows[1].StrmPath {
+			t.Fatal("shared path persisted")
+		}
+		data, err := os.ReadFile(occupied)
+		if err != nil || string(data) != "private" {
+			t.Fatalf("changed existing file %q %v", data, err)
+		}
+	}
+}
