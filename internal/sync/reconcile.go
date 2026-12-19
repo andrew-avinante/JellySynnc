@@ -25,6 +25,7 @@ type inventory struct {
 	problems   []error
 	claims     map[string][]db.SyncedItem
 	duplicates map[int][]db.SyncedItem
+	owners     map[string]int
 	// A tracked path must still belong to a configured output directory.
 	roots map[string]string
 }
@@ -33,7 +34,7 @@ func digest(content string) string { return fmt.Sprintf("%x", sha256.Sum256([]by
 
 type sourceKey struct{ remote, id, res string }
 
-func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*inventory, error) {
+func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem, presence remoteIndex) (*inventory, error) {
 	state := &inventory{
 		byGroup:    make(map[int]db.SyncedItem),
 		used:       newStringSet(),
@@ -42,6 +43,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 		verified:   make(map[int]string),
 		claims:     make(map[string][]db.SyncedItem),
 		duplicates: make(map[int][]db.SyncedItem),
+		owners:     make(map[string]int),
 		roots:      make(map[string]string),
 	}
 
@@ -165,9 +167,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 					slog.Warn("multiple existing streams for one item; leaving untouched", "path", path)
 					return nil
 				}
-				if len(claims) > 1 {
-					state.duplicates[i] = claims
-				}
+				state.owners[path] = i
 				state.verified[i] = digest(content)
 				row.StrmPath = path
 				state.byGroup[i] = row
@@ -178,6 +178,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 			return nil, fmt.Errorf("scanning streams: %w", err)
 		}
 	}
+	state.resolveSharedPaths(sources, presence)
 	// A moved source or missing file may no longer have a matching URL.
 	for _, row := range rows {
 		if state.used.has(row.ID) || state.roots[row.ID] == "" {
@@ -208,8 +209,87 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 			continue
 		}
 		state.byGroup[i] = row
+		state.owners[filepath.Clean(row.StrmPath)] = i
 	}
 	return state, nil
+}
+
+// An existing URL determines which group keeps a shared path. If the file
+// disappeared, use the first live group in configuration order. Other live
+// groups keep their own tracking rows and receive separate destinations.
+func (state *inventory) resolveSharedPaths(sources map[sourceKey]int, presence remoteIndex) {
+	for path, claims := range state.claims {
+		if len(claims) < 2 {
+			continue
+		}
+		owner, verified := state.owners[path]
+		if !verified && !strmFileMissing(path) {
+			continue
+		}
+		live := make(map[int][]db.SyncedItem)
+		var stale []db.SyncedItem
+		for _, row := range claims {
+			i, ok := sources[sourceKey{row.RemoteID, row.JellyfinItemID, row.Resolution}]
+			if !ok {
+				// A source filtered out by the library settings may still be live.
+				if remote := presence[row.RemoteID]; remote != nil && !remote.jellyfinIDs.has(row.JellyfinItemID) {
+					stale = append(stale, row)
+				}
+				continue
+			}
+			if state.roots[row.ID] == "" {
+				continue
+			}
+			if current, found := state.byGroup[i]; found && filepath.Clean(current.StrmPath) != path {
+				continue
+			}
+			if !verified && (len(live) == 0 || i < owner) {
+				owner = i
+			}
+			live[i] = append(live[i], row)
+		}
+		if len(live) == 0 {
+			continue
+		}
+		state.owners[path] = owner
+		for i, rows := range live {
+			if _, found := state.byGroup[i]; !found {
+				best := rows[0]
+				for _, row := range rows[1:] {
+					if row.ID < best.ID {
+						best = row
+					}
+				}
+				state.byGroup[i] = best
+			}
+			state.duplicates[i] = rows
+		}
+		state.duplicates[owner] = append(state.duplicates[owner], stale...)
+	}
+}
+
+// Pick a repeatable filename that cannot introduce path components from
+// remote identifiers. Never reuse a path reserved by another stream.
+func (state *inventory) alternatePath(path string, c candidate) (string, error) {
+	stem := strings.TrimSuffix(path, ".strm")
+	key := digest(c.Remote.ID + "\x00" + c.Item.JellyfinID + "\x00" + c.Item.Resolution)[:12]
+	for n := 0; ; n++ {
+		suffix := key
+		if n > 0 {
+			suffix = fmt.Sprintf("%s-%d", key, n)
+		}
+		alt := stem + " - " + suffix + ".strm"
+		if _, ok := state.owners[alt]; ok || len(state.claims[alt]) > 0 {
+			continue
+		}
+		_, err := os.Lstat(alt)
+		if errors.Is(err, os.ErrNotExist) {
+			return alt, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
 }
 
 // Select a claimant only when its source still produces the URL on disk.
@@ -314,8 +394,27 @@ func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *
 				continue
 			}
 		}
-		if len(state.claims[filepath.Clean(path)]) > 1 && len(state.duplicates[i]) == 0 {
+		path = filepath.Clean(path)
+		owner, reserved := state.owners[path]
+		if !reserved && len(state.claims[path]) > 1 {
 			continue
+		}
+		if reserved && owner != i {
+			if !complete {
+				continue
+			}
+			alternate, err := state.alternatePath(path, winner)
+			if err != nil {
+				problems = append(problems, err)
+				continue
+			}
+			path = alternate
+			exists = false
+		}
+		state.owners[path] = i
+		// A shared path missing at scan time must be created exclusively.
+		if len(state.claims[path]) > 1 && state.verified[i] == "" {
+			exists = false
 		}
 		changed, err := s.saveStream(winner, row, path, exists, state.verified[i])
 		if err != nil {

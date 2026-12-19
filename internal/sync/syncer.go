@@ -78,7 +78,7 @@ func (s *Syncer) Run(ctx context.Context) (retErr error) {
 	}
 	multiResolution := newMultiResolutionSet(candidates, targetIndex)
 	groups := groupCandidates(ordered)
-	state, err := s.reconcile(groups, syncedItems)
+	state, err := s.reconcile(groups, syncedItems, presence)
 	if err != nil {
 		return errors.Join(scanErr, err)
 	}
