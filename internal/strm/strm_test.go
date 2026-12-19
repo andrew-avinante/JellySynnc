@@ -274,3 +274,15 @@ func TestDelete(t *testing.T) {
 		}
 	})
 }
+
+func TestRootBoundary(t *testing.T) {
+	remote := config.RemoteConfig{RootStart: "/media/", StrmURL: "https://stream.test/base/"}
+	for _, bad := range []string{"/media-other/Movies/file.mkv", "/media/Movies/../../escape.mkv", "/media/Movies/a\nb"} {
+		if _, err := BuildURL(bad, remote); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+		if _, err := BuildPath(jellyfin.MediaItem{FilePath: bad}, t.TempDir(), remote, ""); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}

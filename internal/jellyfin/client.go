@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"time"
 
 	api "github.com/sj14/jellyfin-go/api"
 )
@@ -28,6 +30,8 @@ type MediaItem struct {
 	SeriesName        string
 	SeriesID          string
 	SeriesProviderIDs map[string]string
+	Year              int
+	HasSeason         bool
 	SeasonNumber      int
 	EpisodeNumber     int
 }
@@ -40,6 +44,7 @@ type Client struct {
 
 func NewClient(baseURL, apiKey string) *Client {
 	cfg := &api.Configuration{
+		HTTPClient:    &http.Client{Timeout: 90 * time.Second},
 		Servers:       api.ServerConfigurations{{URL: baseURL}},
 		DefaultHeader: map[string]string{"Authorization": fmt.Sprintf(`MediaBrowser Token="%s"`, apiKey)},
 	}
@@ -70,61 +75,63 @@ func (c *Client) GetLibraries(ctx context.Context) ([]Library, error) {
 	return libs, nil
 }
 
-// GetLeafItems returns a flat slice of every Movie and Episode in the given library via a
-// single recursive API call. Items with multiple media sources (e.g. a 1080p and 4K version
-// of the same file) produce one MediaItem per source, so the slice may contain more entries
-// than there are Jellyfin items.
-func (c *Client) GetLeafItems(ctx context.Context, libraryID string) ([]MediaItem, error) {
-	// Fetch series provider IDs first so we can attach them to episodes for
-	// (series, season, episode) fallback matching when episode-level PIDs disagree.
-	seriesPIDs, err := c.getSeriesProviderIDs(ctx, libraryID)
-	if err != nil {
-		seriesPIDs = nil
-	}
-
-	result, _, err := c.inner.ItemsAPI.GetItems(ctx).
-		ParentId(libraryID).
-		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_EPISODE}).
-		Recursive(true).
-		Fields([]api.ItemFields{
-			api.ITEMFIELDS_PROVIDER_IDS,
-			api.ITEMFIELDS_PATH,
-			api.ITEMFIELDS_MEDIA_SOURCES,
-		}).
-		Execute()
-	if err != nil {
-		return nil, fmt.Errorf("GetItems(parentId=%s): %w", libraryID, err)
-	}
-
-	var leaves []MediaItem
-	for _, item := range result.GetItems() {
-		mediaItems := c.enrichItem(item)
-		for i := range mediaItems {
-			if pids, ok := seriesPIDs[mediaItems[i].SeriesID]; ok {
-				mediaItems[i].SeriesProviderIDs = pids
-			}
+// Walk every page, advancing by the actual count (servers may cap the limit).
+// A partial inventory must never be used to infer deletions.
+func (c *Client) pages(ctx context.Context, library string, kinds []api.BaseItemKind, fields []api.ItemFields, visit func(api.BaseItemDto)) error {
+	seen := make(map[string]bool)
+	total := -1
+	for offset := 0; ; {
+		result, _, err := c.inner.ItemsAPI.GetItems(ctx).ParentId(library).Recursive(true).
+			IncludeItemTypes(kinds).Fields(fields).EnableTotalRecordCount(true).StartIndex(int32(offset)).Limit(500).Execute()
+		if err != nil {
+			return fmt.Errorf("GetItems(%s, offset %d): %w", library, offset, err)
 		}
-		leaves = append(leaves, mediaItems...)
+		if result == nil {
+			return fmt.Errorf("empty response for library %s", library)
+		}
+		count, ok := result.GetTotalRecordCountOk()
+		if !ok || count == nil || (total >= 0 && int(*count) != total) {
+			return fmt.Errorf("missing or unstable item count for %s", library)
+		}
+		total = int(*count)
+		items := result.GetItems()
+		if offset+len(items) > total || (len(items) == 0 && offset < total) {
+			return fmt.Errorf("incomplete inventory for %s at %d of %d", library, offset, total)
+		}
+		for _, item := range items {
+			id := item.GetId()
+			if id == "" || seen[id] {
+				return fmt.Errorf("missing or repeated item ID in %s at offset %d", library, offset)
+			}
+			seen[id] = true
+			visit(item)
+		}
+		offset += len(items)
+		if offset == total {
+			return nil
+		}
 	}
-	return leaves, nil
 }
 
-func (c *Client) getSeriesProviderIDs(ctx context.Context, libraryID string) (map[string]map[string]string, error) {
-	result, _, err := c.inner.ItemsAPI.GetItems(ctx).
-		ParentId(libraryID).
-		IncludeItemTypes([]api.BaseItemKind{api.BASEITEMKIND_SERIES}).
-		Recursive(true).
-		Fields([]api.ItemFields{api.ITEMFIELDS_PROVIDER_IDS}).
-		Execute()
+func (c *Client) GetLeafItems(ctx context.Context, libraryID string) ([]MediaItem, error) {
+	series := make(map[string]map[string]string)
+	err := c.pages(ctx, libraryID, []api.BaseItemKind{api.BASEITEMKIND_SERIES}, []api.ItemFields{api.ITEMFIELDS_PROVIDER_IDS}, func(item api.BaseItemDto) {
+		series[item.GetId()] = normalizeProviderIDs(item.GetProviderIds())
+	})
 	if err != nil {
-		return nil, fmt.Errorf("GetItems(series in %s): %w", libraryID, err)
+		return nil, fmt.Errorf("series: %w", err)
 	}
-
-	out := make(map[string]map[string]string, len(result.GetItems()))
-	for _, s := range result.GetItems() {
-		out[s.GetId()] = normalizeProviderIDs(s.GetProviderIds())
+	var leaves []MediaItem
+	err = c.pages(ctx, libraryID, []api.BaseItemKind{api.BASEITEMKIND_MOVIE, api.BASEITEMKIND_EPISODE}, []api.ItemFields{api.ITEMFIELDS_PROVIDER_IDS, api.ITEMFIELDS_PATH, api.ITEMFIELDS_MEDIA_SOURCES}, func(item api.BaseItemDto) {
+		for _, media := range c.enrichItem(item) {
+			media.SeriesProviderIDs = series[media.SeriesID]
+			leaves = append(leaves, media)
+		}
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return leaves, nil
 }
 
 func (c *Client) GetItem(ctx context.Context, itemID string) ([]MediaItem, error) {
@@ -149,7 +156,9 @@ func (c *Client) GetItem(ctx context.Context, itemID string) ([]MediaItem, error
 }
 
 func (c *Client) enrichItem(item api.BaseItemDto) []MediaItem {
+	season, _ := item.GetParentIndexNumberOk()
 	base := MediaItem{
+		Year: int(item.GetProductionYear()), HasSeason: season != nil, FilePath: item.GetPath(),
 		JellyfinID:    item.GetId(),
 		Name:          item.GetName(),
 		Type:          string(item.GetType()),
@@ -170,7 +179,9 @@ func (c *Client) enrichItem(item api.BaseItemDto) []MediaItem {
 	mediaItems := make([]MediaItem, 0, len(sources))
 	for _, src := range sources {
 		mediaItem := base
-		mediaItem.FilePath = src.GetPath()
+		if path := src.GetPath(); path != "" {
+			mediaItem.FilePath = path
+		}
 		mediaItem.Resolution = "unknown"
 		mediaItem.Encoding = "unknown"
 		for _, stream := range src.GetMediaStreams() {
@@ -188,7 +199,11 @@ func (c *Client) enrichItem(item api.BaseItemDto) []MediaItem {
 func normalizeProviderIDs(ids map[string]string) map[string]string {
 	out := make(map[string]string, len(ids))
 	for k, v := range ids {
-		out[strings.ToLower(k)] = v
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.ToLower(strings.TrimSpace(v))
+		if k != "" && v != "" && v != "0" {
+			out[k] = v
+		}
 	}
 	return out
 }

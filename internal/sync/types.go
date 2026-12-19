@@ -1,9 +1,7 @@
 package sync
 
 import (
-	"encoding/json"
 	"log/slog"
-	"path/filepath"
 
 	"github.com/andrew-avinante/JellySynnc/internal/config"
 	"github.com/andrew-avinante/JellySynnc/internal/db"
@@ -63,39 +61,6 @@ type resolutionIndex map[string]stringSet
 
 func newResolutionIndex() resolutionIndex { return make(resolutionIndex) }
 
-// syncedIndex is a decoded, indexed view of the synced_items table built once
-// per run. It supports the write pass (coverage lookups by key, directory reuse
-// for multi-resolution variants) and the removal pass (decoded provider IDs per
-// row). Rows with corrupt provider_ids JSON are logged and omitted.
-type syncedIndex struct {
-	byKey            map[candidateKey]db.SyncedItem // (providerKey, resolution) -> row
-	dirByProviderKey map[string]string              // providerKey -> dir of its existing strm
-	pidsByItemID     map[string]map[string]string   // synced_item.ID -> decoded provider IDs
-}
-
-func newSyncedIndex(items []db.SyncedItem) syncedIndex {
-	index := syncedIndex{
-		byKey:            make(map[candidateKey]db.SyncedItem),
-		dirByProviderKey: make(map[string]string),
-		pidsByItemID:     make(map[string]map[string]string),
-	}
-	for _, item := range items {
-		var pids map[string]string
-		if err := json.Unmarshal([]byte(item.ProviderIDs), &pids); err != nil {
-			slog.Warn("corrupt provider_ids in db, skipping", "id", item.ID, "err", err)
-			continue
-		}
-		index.pidsByItemID[item.ID] = pids
-		dir := filepath.Dir(item.StrmPath)
-		for k, v := range pids {
-			pk := providerKey(k, v)
-			index.byKey[candidateKey{ProviderKey: pk, Resolution: item.Resolution}] = item
-			index.dirByProviderKey[pk] = dir
-		}
-	}
-	return index
-}
-
 // remotePresence records everything currently present on one remote: the set of
 // provider keys and the set of Jellyfin item IDs across that remote's libraries.
 type remotePresence struct {
@@ -103,29 +68,20 @@ type remotePresence struct {
 	jellyfinIDs  stringSet
 }
 
-// remoteIndex maps remoteID -> remotePresence. It is built from the candidateMap
-// (already fetched) so the removal pass needs no extra API calls and uses stable
-// cross-server IDs.
+// Track the full inventory, including items skipped by sync_unknown_provider_ids.
+// Losing metadata is not evidence that a file was removed.
 type remoteIndex map[string]*remotePresence
 
-func newRemoteIndex(candidates candidateMap) remoteIndex {
-	index := make(remoteIndex)
-	for key, entries := range candidates {
-		for _, entry := range entries {
-			remoteID := entry.Remote.GetID()
-			presence := index[remoteID]
-			if presence == nil {
-				presence = &remotePresence{
-					providerKeys: newStringSet(),
-					jellyfinIDs:  newStringSet(),
-				}
-				index[remoteID] = presence
-			}
-			presence.providerKeys.add(key.ProviderKey)
-			presence.jellyfinIDs.add(entry.Item.JellyfinID)
-		}
+func (index remoteIndex) observe(remote string, item jellyfin.MediaItem) {
+	presence := index[remote]
+	if presence == nil {
+		presence = &remotePresence{providerKeys: newStringSet(), jellyfinIDs: newStringSet()}
+		index[remote] = presence
 	}
-	return index
+	presence.jellyfinIDs.add(item.JellyfinID)
+	for _, pk := range identityKeys(item.ProviderIDs) {
+		presence.providerKeys.add(pk)
+	}
 }
 
 // stillPresent reports whether a previously synced row still exists on its
@@ -139,8 +95,8 @@ func (index remoteIndex) stillPresent(remoteID string, pids map[string]string, j
 	if !ok {
 		return false, false
 	}
-	for k, v := range pids {
-		if presence.providerKeys.has(providerKey(k, v)) {
+	for _, pk := range identityKeys(pids) {
+		if presence.providerKeys.has(pk) {
 			return true, true
 		}
 	}
@@ -193,8 +149,8 @@ func newCandidateMap() candidateMap { return make(candidateMap) }
 // add resolves provider IDs for item and inserts one candidate entry per
 // (providerKey, resolution) pair. Items with no provider IDs are skipped or
 // given a synthetic ID depending on the mapping's sync_unknown_provider_ids flag.
-func (candidates candidateMap) add(item jellyfin.MediaItem, remote config.RemoteConfig, mapping config.LibraryMapping) {
-	if len(item.ProviderIDs) == 0 {
+func (candidates candidateMap) add(item jellyfin.MediaItem, remote config.RemoteConfig, mapping config.LibraryMapping) (candidate, bool) {
+	if len(identityKeys(item.ProviderIDs)) == 0 {
 		if !mapping.GetSyncUnknownProviderIDs() {
 			slog.Warn("skipping item with no provider IDs",
 				"name", item.Name,
@@ -202,7 +158,7 @@ func (candidates candidateMap) add(item jellyfin.MediaItem, remote config.Remote
 				"remote_id", remote.GetID(),
 				"hint", "set sync_unknown_provider_ids: true in library mapping to sync anyway",
 			)
-			return
+			return candidate{}, false
 		}
 		// Inject synthetic provider ID so the item is tracked in the DB
 		// and resolves consistently across runs. Uses "jellyfin_<remoteID>"
@@ -221,4 +177,5 @@ func (candidates candidateMap) add(item jellyfin.MediaItem, remote config.Remote
 		key := candidateKey{ProviderKey: providerKey(k, v), Resolution: item.Resolution}
 		candidates[key] = append(candidates[key], candidate{Remote: remote, Item: item, LibraryMapping: mapping})
 	}
+	return candidate{Remote: remote, Item: item, LibraryMapping: mapping}, true
 }

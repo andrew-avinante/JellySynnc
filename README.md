@@ -4,12 +4,20 @@ Sync media from remote Jellyfin servers to a local Jellyfin instance using `.str
 
 ## How it works
 
-1. Scans your local (target) Jellyfin library to build a coverage map of what's already present
-2. Scans each configured remote Jellyfin library for media
-3. For each item on a remote that isn't already on the target, writes a `.strm` file containing the direct stream URL
-4. For each previously synced item that has since been removed from its remote, deletes the `.strm` file
+1. Read the target and remote libraries in pages. Check that each scan returns the expected number of distinct Jellyfin items.
+2. Group remote copies by media type, resolution and shared provider IDs. Apply the configured tie breakers once per group.
+3. Check existing stream files and SQLite tracking records before writing missing streams.
+4. Remove verified streams whose source disappeared only after a successful scan and write pass. An empty remote inventory alone never triggers deletion.
 
-Media is matched by provider IDs (IMDB, TVDB, TMDB, etc.), so duplicates across remotes are deduplicated. When the same title exists at multiple resolutions (e.g., 1080p on one remote, 4K on another), JellySynnc tracks them separately and appends a resolution suffix to the filename.
+Movie matching can also use a normalized title and production year when servers use different providers. Conflicting IDs from the same provider prevent a title match. An unidentified target with no year can still match by exact title. Episodes can match by series provider ID, season and episode number, including season zero. When numbering is unavailable, the episode title must match within the same series. Distinct known resolutions remain separate.
+
+### Recovering stream files
+
+After losing the database, restore the same configuration and run `JellySynnc --config config.yaml sync`. Each sync searches the configured `local_path` directories for regular `.strm` files, including files Jellyfin has already indexed. A single matching URL from the current remote inventory lets JellySynnc rebuild tracking at the original local path. This also repairs a partially populated database. A tracked file missing from disk can be recreated on the next successful sync.
+
+Use dedicated output directories. An existing file with the same stream URL can become managed and eligible for future updates and deletion. Matching uses the complete URL after trimming surrounding whitespace. If the streaming host, base path, or remote filename changed since the database was lost, the old pointer may need manual review. Multiple existing files for the same variant are left in place and logged.
+
+SQLite migrations run automatically. Existing rows gain a content hash when their URL is verified. JellySynnc refuses to overwrite unrelated files or delete unverified legacy pointers. If a remote scan fails, new items from healthy libraries can still sync, but existing streams stay in place and the run reports an error. A failed target scan stops the run before writes.
 
 ## Features
 

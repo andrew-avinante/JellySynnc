@@ -1,0 +1,208 @@
+package sync
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/andrew-avinante/JellySynnc/internal/config"
+	"github.com/andrew-avinante/JellySynnc/internal/db"
+	"github.com/andrew-avinante/JellySynnc/internal/jellyfin"
+)
+
+func movie(id string, ids map[string]string) jfItem {
+	return jfItem{Id: id, Name: "Film", Type: "Movie", ProviderIds: ids, MediaSources: []jfMediaSource{{Path: "/media/Movies/" + id + ".mkv", MediaStreams: []jfMediaStream{{Type: "Video", Height: 1080, Codec: "hevc"}}}}}
+}
+
+func fixture(t *testing.T, root string, target []jfItem, remotes ...[]jfItem) *Syncer {
+	t.Helper()
+	libs := []jfVirtualFolder{{ItemId: "movies", Name: "Movies", CollectionType: "movies"}}
+	local := newJellyfinServer(t, libs, map[string][]jfItem{"movies": target})
+	cfg := &config.Config{Target: config.TargetConfig{URL: local.URL, APIKey: "test"}}
+	for i, items := range remotes {
+		remote := newJellyfinServer(t, libs, map[string][]jfItem{"movies": items})
+		id := string(rune('a' + i))
+		cfg.Remotes = append(cfg.Remotes, config.RemoteConfig{ID: id, APIURL: remote.URL, APIKey: "test", StrmURL: "https://" + id + ".test/base/", RootStart: "/media/", LibraryMappings: []config.LibraryMapping{{RemoteName: "Movies", LocalPath: root}}})
+	}
+	return New(cfg, setupTestDB(t))
+}
+
+func runRows(t *testing.T, s *Syncer, count int) []db.SyncedItem {
+	t.Helper()
+	if err := s.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.GetAllSyncedItems(s.db)
+	if err != nil || len(rows) != count {
+		t.Fatalf("rows %+v, error %v", rows, err)
+	}
+	return rows
+}
+
+func TestRecoverAndRepair(t *testing.T) {
+	root := t.TempDir()
+	item := movie("original", map[string]string{"Tmdb": "12"})
+	s := fixture(t, root, nil, []jfItem{item})
+	original := runRows(t, s, 1)[0]
+	custom := filepath.Join(root, "custom.strm")
+	if err := os.Rename(original.StrmPath, custom); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := runRows(t, s, 1)[0]
+	if moved.StrmPath != custom || moved.ID != original.ID {
+		t.Fatalf("rename lost original row: %+v", moved)
+	}
+	// Fresh database, target already indexes the stream.
+	fresh := fixture(t, root, []jfItem{item}, []jfItem{item})
+	for range 2 {
+		row := runRows(t, fresh, 1)[0]
+		now, err := os.Stat(custom)
+		if err != nil || !os.SameFile(info, now) || row.StrmPath != custom || row.ContentHash == "" || row.JellyfinItemID != "original" {
+			t.Fatalf("recovery %+v, %v", row, err)
+		}
+	}
+	if err := os.Remove(custom); err != nil {
+		t.Fatal(err)
+	}
+	runRows(t, fresh, 1)
+	content, err := os.ReadFile(custom)
+	if err != nil || string(content) != "https://a.test/base/Movies/original.mkv" {
+		t.Fatalf("repair %s %v", content, err)
+	}
+}
+
+func TestRemoteAliasesAndFailover(t *testing.T) {
+	root := t.TempDir()
+	a := movie("first", map[string]string{"Tmdb": "123"})
+	b := movie("second", map[string]string{"Imdb": "TT1"})
+	bridge := movie("bridge", map[string]string{"Imdb": " tt1 ", "Tmdb": "123"})
+	s := fixture(t, root, nil, []jfItem{a}, []jfItem{b}, []jfItem{bridge})
+	row := runRows(t, s, 1)[0]
+	if row.RemoteID != "a" {
+		t.Fatal(row)
+	}
+	// A different item keeps the old server nonempty for the removal pass.
+	next := fixture(t, root, nil, []jfItem{movie("other", map[string]string{"Tmdb": "999"})}, []jfItem{bridge})
+	next.db = s.db
+	for range 2 {
+		rows := runRows(t, next, 2)
+		found := false
+		for _, r := range rows {
+			if r.ID != row.ID {
+				continue
+			}
+			found = true
+			data, err := os.ReadFile(r.StrmPath)
+			if err != nil || r.StrmPath != row.StrmPath || r.RemoteID != "b" || r.JellyfinItemID != "bridge" || string(data) != "https://b.test/base/Movies/bridge.mkv" {
+				t.Fatalf("failover %+v %s %v", r, data, err)
+			}
+		}
+		if !found {
+			t.Fatal("original row lost")
+		}
+	}
+}
+
+func TestPartialScanPreservesStreams(t *testing.T) {
+	root := t.TempDir()
+	s := fixture(t, root, nil, []jfItem{movie("gone", map[string]string{"Tmdb": "1"})})
+	row := runRows(t, s, 1)[0]
+	next := fixture(t, root, nil, []jfItem{movie("new", map[string]string{"Tmdb": "2"})})
+	next.db = s.db
+	next.cfg.Remotes[0].LibraryMappings = append(next.cfg.Remotes[0].LibraryMappings, config.LibraryMapping{RemoteName: "Missing", LocalPath: root})
+	if err := next.Run(t.Context()); err == nil {
+		t.Fatal("expected scan error")
+	}
+	if _, err := os.Stat(row.StrmPath); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.GetAllSyncedItems(s.db)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("healthy additions lost %v %v", rows, err)
+	}
+}
+
+func TestProtectUnverifiedFiles(t *testing.T) {
+	root := t.TempDir()
+	s := fixture(t, root, nil, []jfItem{movie("file", map[string]string{"Tmdb": "1"})})
+	row := runRows(t, s, 1)[0]
+	if err := os.WriteFile(row.StrmPath, []byte("private"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Run(t.Context()); err == nil {
+		t.Fatal("expected modified stream warning")
+	}
+	next := fixture(t, root, nil, []jfItem{movie("other", map[string]string{"Tmdb": "2"})})
+	next.db = s.db
+	if _, err := s.db.Exec("UPDATE synced_items SET content_hash=''"); err != nil {
+		t.Fatal(err)
+	}
+	runRows(t, next, 2)
+	data, err := os.ReadFile(row.StrmPath)
+	if err != nil || string(data) != "private" {
+		t.Fatalf("changed file %s %v", data, err)
+	}
+	if _, err := installStream(root, row.StrmPath, "overwrite", false, ""); err == nil {
+		t.Fatal("overwrote unrelated file")
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installStream(root, filepath.Join(root, "link", "file.strm"), "x", false, ""); err == nil {
+		t.Fatal("followed symlink")
+	}
+}
+
+func TestFallbackIdentity(t *testing.T) {
+	m := jellyfin.MediaItem{Type: "Movie", Name: "A Film!", Year: 2000, Resolution: "1080p", ProviderIDs: map[string]string{"tmdb": "1"}}
+	other := m
+	other.Name = "a film"
+	other.ProviderIDs = map[string]string{"imdb": "tt1"}
+	check := func(want bool) {
+		t.Helper()
+		target := NewTargetIndex()
+		target.Add(m)
+		got, _ := target.fallbackCoverage(other)
+		groups := groupCandidates([]candidate{{Item: m}, {Item: other}})
+		if got != want || (len(groups) == 1) != want {
+			t.Fatalf("target=%v groups=%d want=%v for %+v", got, len(groups), want, other)
+		}
+	}
+	check(true)
+	other.Year = 2024
+	check(false)
+	other.Year = 2000
+	other.ProviderIDs = map[string]string{"tmdb": "2"}
+	check(false)
+	other.ProviderIDs = map[string]string{"imdb": "tt1"}
+	other.Resolution = "4K"
+	check(false)
+	m = jellyfin.MediaItem{Type: "Episode", Name: "Special", HasSeason: true, EpisodeNumber: 1, SeriesProviderIDs: map[string]string{"tvdb": "10"}}
+	other = m
+	other.Name = "Renamed"
+	check(true)
+	other.Name = m.Name
+	other.EpisodeNumber = 2
+	check(false)
+}
+
+func TestUnknownTargetDoesNotHideVariants(t *testing.T) {
+	root := t.TempDir()
+	ids := map[string]string{"Tmdb": "123"}
+	target := movie("stream", ids)
+	target.MediaSources = nil
+	hd := movie("hd", ids)
+	uhd := movie("uhd", ids)
+	uhd.MediaSources[0].MediaStreams[0].Height = 2160
+	s := fixture(t, root, []jfItem{target}, []jfItem{hd, uhd})
+	for range 2 {
+		rows := runRows(t, s, 2)
+		if rows[0].Resolution == rows[1].Resolution {
+			t.Fatal("lost variant")
+		}
+	}
+}

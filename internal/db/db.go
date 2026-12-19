@@ -10,6 +10,8 @@ import (
 )
 
 type SyncedItem struct {
+	MediaType      string    `db:"media_type"`
+	ContentHash    string    `db:"content_hash"`
 	ID             string    `db:"id"`
 	RemoteID       string    `db:"remote_id"`
 	JellyfinItemID string    `db:"jellyfin_item_id"`
@@ -64,18 +66,20 @@ func Connect(dbPath string) (*sqlx.DB, error) {
 
 func InsertSyncedItem(db *sqlx.DB, item SyncedItem) error {
 	_, err := db.NamedExec(`
-		INSERT INTO synced_items (id, remote_id, jellyfin_item_id, provider_ids, resolution, encoding, strm_path)
-		VALUES (:id, :remote_id, :jellyfin_item_id, :provider_ids, :resolution, :encoding, :strm_path)
+		INSERT INTO synced_items (id, remote_id, jellyfin_item_id, provider_ids, resolution, encoding, strm_path, media_type, content_hash)
+		VALUES (:id, :remote_id, :jellyfin_item_id, :provider_ids, :resolution, :encoding, :strm_path, :media_type, :content_hash)
 	`, item)
 	return err
 }
 
 func UpdateSyncedItem(db *sqlx.DB, item SyncedItem) error {
-	_, err := db.Exec(`
+	_, err := db.NamedExec(`
 		UPDATE synced_items
-		SET remote_id = ?, strm_path = ?, encoding = ?, updated_at = datetime('now')
-		WHERE id = ?
-	`, item.RemoteID, item.StrmPath, item.Encoding, item.ID)
+		SET remote_id = :remote_id, strm_path = :strm_path, encoding = :encoding,
+ jellyfin_item_id=:jellyfin_item_id, provider_ids=:provider_ids, resolution=:resolution,
+ media_type=:media_type, content_hash=:content_hash, updated_at = datetime('now')
+		WHERE id = :id
+	`, item)
 	return err
 }
 
