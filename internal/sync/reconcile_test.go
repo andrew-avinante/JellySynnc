@@ -206,3 +206,64 @@ func TestUnknownTargetDoesNotHideVariants(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateTrackingRows(t *testing.T) {
+	for _, verified := range []bool{true, false} {
+		name := "unverified"
+		if verified {
+			name = "verified"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			item := movie("shared", map[string]string{"Tmdb": "12"})
+			s := fixture(t, root, nil, []jfItem{item})
+			path := filepath.Join(root, "shared.strm")
+			content := "https://a.test/base/Movies/shared.mkv"
+			if !verified {
+				content = "manually edited"
+			}
+			if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate legacy rows left by different remote copies claiming the same path.
+			row := db.SyncedItem{ID: "live", RemoteID: "a", JellyfinItemID: "shared", Resolution: "1080p", ProviderIDs: `{"tmdb":"12"}`, StrmPath: path}
+			if err := db.InsertSyncedItem(s.db, row); err != nil {
+				t.Fatal(err)
+			}
+			stale := row
+			stale.ID, stale.JellyfinItemID, stale.ProviderIDs = "a-stale", "gone", `{"tmdb":"99"}`
+			stale.ContentHash = digest(content)
+			if err := db.InsertSyncedItem(s.db, stale); err != nil {
+				t.Fatal(err)
+			}
+
+			// Unrelated items should still sync, even when ownership is unclear.
+			next := fixture(t, root, nil, []jfItem{item, movie("new", map[string]string{"Tmdb": "13"})})
+			next.db = s.db
+			want := 3
+			if verified {
+				want = 2
+			}
+			for range 2 {
+				rows := runRows(t, next, want)
+				for _, tracked := range rows {
+					if verified && tracked.StrmPath == path && (tracked.ID != row.ID || tracked.ContentHash != digest(content)) {
+						t.Fatalf("wrong row kept: %+v", tracked)
+					}
+				}
+				after, err := os.Stat(path)
+				if err != nil || !os.SameFile(before, after) {
+					t.Fatalf("existing file replaced: %v", err)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil || string(data) != content {
+					t.Fatalf("existing content changed: %q, %v", data, err)
+				}
+			}
+		})
+	}
+}

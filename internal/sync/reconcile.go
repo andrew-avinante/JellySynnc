@@ -17,12 +17,14 @@ import (
 )
 
 type inventory struct {
-	byGroup  map[int]db.SyncedItem
-	used     stringSet
-	blocked  map[int]bool
-	renamed  map[int]string
-	verified map[int]string
-	problems []error
+	byGroup    map[int]db.SyncedItem
+	used       stringSet
+	blocked    map[int]bool
+	renamed    map[int]string
+	verified   map[int]string
+	problems   []error
+	claims     map[string][]db.SyncedItem
+	duplicates map[int][]db.SyncedItem
 	// A tracked path must still belong to a configured output directory.
 	roots map[string]string
 }
@@ -32,8 +34,17 @@ func digest(content string) string { return fmt.Sprintf("%x", sha256.Sum256([]by
 type sourceKey struct{ remote, id, res string }
 
 func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*inventory, error) {
-	state := &inventory{renamed: map[int]string{}, byGroup: map[int]db.SyncedItem{}, used: newStringSet(), blocked: map[int]bool{}, roots: map[string]string{}, verified: map[int]string{}}
-	paths := map[string]db.SyncedItem{}
+	state := &inventory{
+		byGroup:    make(map[int]db.SyncedItem),
+		used:       newStringSet(),
+		blocked:    make(map[int]bool),
+		renamed:    make(map[int]string),
+		verified:   make(map[int]string),
+		claims:     make(map[string][]db.SyncedItem),
+		duplicates: make(map[int][]db.SyncedItem),
+		roots:      make(map[string]string),
+	}
+
 	sources := map[sourceKey]int{}
 	aliases := map[candidateKey]int{}
 	urls := map[string]map[string]int{}
@@ -65,10 +76,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 	}
 	for _, row := range rows {
 		path := filepath.Clean(row.StrmPath)
-		if _, exists := paths[path]; exists {
-			return nil, fmt.Errorf("multiple rows claim %s", path)
-		}
-		paths[path] = row
+		state.claims[path] = append(state.claims[path], row)
 		for _, remote := range s.cfg.Remotes {
 			if remote.ID != row.RemoteID {
 				continue
@@ -81,6 +89,16 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 				}
 			}
 		}
+	}
+	for path, claims := range state.claims {
+		if len(claims) < 2 {
+			continue
+		}
+		for _, row := range claims {
+			// A stale claimant must never delete a shared file.
+			state.used.add(row.ID)
+		}
+		slog.Warn("multiple database rows claim stream", "path", path, "rows", len(claims))
 	}
 	// Scan even when Jellyfin already indexes these streams. A rebuilt DB
 	// needs ownership records before the target coverage check can skip them.
@@ -108,9 +126,24 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 			}
 			content := strings.TrimSpace(string(data))
 			i, matched := index[content]
-			row, tracked := paths[path]
+			claims := state.claims[path]
+			tracked := len(claims) > 0
+			var row db.SyncedItem
+			switch {
+			case len(claims) > 1:
+				if !matched || i < 0 {
+					return nil
+				}
+				row = matchingClaim(claims, groups[i], root, content)
+				if row.ID == "" {
+					state.blocked[i] = true
+					return nil
+				}
+			case tracked:
+				row = claims[0]
+			}
 			if tracked {
-				if state.roots[row.ID] != root {
+				if len(claims) == 1 && state.roots[row.ID] != root {
 					return nil
 				}
 				if row.ContentHash != "" && row.ContentHash != digest(content) {
@@ -131,6 +164,9 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 					state.blocked[i] = true
 					slog.Warn("multiple existing streams for one item; leaving untouched", "path", path)
 					return nil
+				}
+				if len(claims) > 1 {
+					state.duplicates[i] = claims
 				}
 				state.verified[i] = digest(content)
 				row.StrmPath = path
@@ -174,6 +210,28 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem) (*invento
 		state.byGroup[i] = row
 	}
 	return state, nil
+}
+
+// Select a claimant only when its source still produces the URL on disk.
+func matchingClaim(claims []db.SyncedItem, group []candidate, root, content string) db.SyncedItem {
+	hash := digest(content)
+	var best db.SyncedItem
+	for _, row := range claims {
+		if row.ContentHash != "" && row.ContentHash != hash {
+			continue
+		}
+		for _, source := range group {
+			if row.RemoteID != source.Remote.ID || row.JellyfinItemID != source.Item.JellyfinID ||
+				row.Resolution != source.Item.Resolution || root != filepath.Clean(source.LibraryMapping.LocalPath) {
+				continue
+			}
+			url, err := strm.BuildURL(source.Item.FilePath, source.Remote)
+			if err == nil && url == content && (best.ID == "" || row.ID < best.ID) {
+				best = row
+			}
+		}
+	}
+	return best
 }
 
 func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *TargetIndex, multi multiResolutionSet, state *inventory, complete bool) (int, error) {
@@ -230,7 +288,7 @@ func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *
 		winner := s.pickWinner(valid)
 		// During adoption preserve the exact live URL, even when another
 		// source is preferred. A future sync may then repoint it safely.
-		if row.ContentHash == "" && state.verified[i] != "" {
+		if (row.ContentHash == "" || len(state.duplicates[i]) > 0) && state.verified[i] != "" {
 			for _, c := range valid {
 				url, _ := strm.BuildURL(c.Item.FilePath, c.Remote)
 				if digest(url) == state.verified[i] {
@@ -256,6 +314,9 @@ func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *
 				continue
 			}
 		}
+		if len(state.claims[filepath.Clean(path)]) > 1 && len(state.duplicates[i]) == 0 {
+			continue
+		}
 		changed, err := s.saveStream(winner, row, path, exists, state.verified[i])
 		if err != nil {
 			problems = append(problems, fmt.Errorf("%s: %w", path, err))
@@ -263,6 +324,14 @@ func (s *Syncer) writeGroups(ctx context.Context, groups [][]candidate, target *
 		}
 		if changed {
 			added++
+		}
+		for _, duplicate := range state.duplicates[i] {
+			if duplicate.ID == row.ID {
+				continue
+			}
+			if err := db.DeleteSyncedItem(s.db, duplicate.ID); err != nil {
+				problems = append(problems, fmt.Errorf("removing duplicate tracking row for %s: %w", path, err))
+			}
 		}
 	}
 	return added, errors.Join(problems...)
