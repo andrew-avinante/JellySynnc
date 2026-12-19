@@ -18,9 +18,7 @@ type TargetIndex struct {
 	typedCoverage     coverageSet // coverage keyed by type-scoped provider key
 	typedProviderKeys stringSet   // type-scoped "itemType\x00type:id" provider keys
 	resolutions       resolutionIndex
-	episodes          stringSet
-	names             stringSet // exact item names for non-episode name fallback
-	episodeNames      stringSet // "name\x00seriesPK" keys for episode name fallback
+	fallback          map[string][]jellyfin.MediaItem
 }
 
 func NewTargetIndex() *TargetIndex {
@@ -30,9 +28,7 @@ func NewTargetIndex() *TargetIndex {
 		typedCoverage:     newCoverageSet(),
 		typedProviderKeys: newStringSet(),
 		resolutions:       newResolutionIndex(),
-		episodes:          newStringSet(),
-		names:             newStringSet(),
-		episodeNames:      newStringSet(),
+		fallback:          make(map[string][]jellyfin.MediaItem),
 	}
 }
 
@@ -52,16 +48,8 @@ func (t *TargetIndex) Add(item jellyfin.MediaItem) {
 		}
 		t.resolutions[pk].add(item.Resolution)
 	}
-	if item.Type == episodeType {
-		for k, v := range item.SeriesProviderIDs {
-			spk := providerKey(k, v)
-			if item.SeasonNumber > 0 && item.EpisodeNumber > 0 {
-				t.episodes.add(episodeKey(spk, item.SeasonNumber, item.EpisodeNumber))
-			}
-			t.episodeNames.add(episodeNameKey(item.Name, spk))
-		}
-	} else {
-		t.names.add(item.Name)
+	for _, key := range fallbackKeys(item) {
+		t.fallback[key] = append(t.fallback[key], item)
 	}
 }
 
@@ -92,18 +80,6 @@ func (t *TargetIndex) hasTypedProviderKey(itemType, pk string) bool {
 // Callers should treat this as read-only.
 func (t *TargetIndex) Resolutions() resolutionIndex {
 	return t.resolutions
-}
-
-func (t *TargetIndex) HasEpisode(seriesPK string, season, episode int) bool {
-	return t.episodes.has(episodeKey(seriesPK, season, episode))
-}
-
-func (t *TargetIndex) HasName(name string) bool {
-	return t.names.has(name)
-}
-
-func (t *TargetIndex) HasEpisodeName(name, seriesPK string) bool {
-	return t.episodeNames.has(episodeNameKey(name, seriesPK))
 }
 
 // covers reports whether item (the winning candidate for key) is already present
@@ -154,29 +130,13 @@ func (t *TargetIndex) coverWhy(key candidateKey, item jellyfin.MediaItem, multiR
 			return true, "cross-PID providerKey match on " + pk
 		}
 	}
-	// Episode S/E fallback: episode-level PIDs may differ across servers (re-numbered
-	// specials, split episodes), so match by (series PID, season, episode number) instead.
-	if item.Type == episodeType && item.SeasonNumber > 0 && item.EpisodeNumber > 0 {
-		for k, v := range item.SeriesProviderIDs {
-			if t.HasEpisode(providerKey(k, v), item.SeasonNumber, item.EpisodeNumber) {
-				return true, "episode (series, season, episode) fallback match"
-			}
+	// Unknown-resolution streams must not suppress a second known variant.
+	for _, pk := range identityKeys(item.ProviderIDs) {
+		if multiRes[pk] && t.hasTypedProviderKey(item.Type, pk) {
+			return false, "no match"
 		}
 	}
-	// Name fallback: last resort when no numeric identifier matches.
-	// For episodes, require the name to match within the same series (guards against
-	// identically-named episodes in different series). For everything else, exact title match.
-	if item.Type == episodeType {
-		for k, v := range item.SeriesProviderIDs {
-			pk := providerKey(k, v)
-			if t.HasEpisodeName(item.Name, pk) {
-				return true, "episode name + series PID match on " + pk
-			}
-		}
-	} else if t.HasName(item.Name) {
-		return true, "name match"
-	}
-	return false, "no match"
+	return t.fallbackCoverage(item)
 }
 
 // typedProviderKey scopes a provider key by item type. TVDB (and some others) number

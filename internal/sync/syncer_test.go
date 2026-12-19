@@ -785,6 +785,7 @@ func TestRun_RemovesStaleItem(t *testing.T) {
 		ID:             uuid.New().String(),
 		RemoteID:       "remote1",
 		JellyfinItemID: "old-jellyfin-id",
+		ContentHash:    digest("old-content"),
 		ProviderIDs:    provIDs,
 		Resolution:     "1080p",
 		Encoding:       "h265",

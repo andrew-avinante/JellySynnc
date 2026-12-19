@@ -10,23 +10,32 @@ import (
 	"github.com/andrew-avinante/JellySynnc/internal/jellyfin"
 )
 
-func BuildURL(filePath string, remote config.RemoteConfig) (string, error) {
-	if !strings.HasPrefix(filePath, remote.GetRootStart()) {
-		return "", fmt.Errorf("file path %q does not start with root_start %q", filePath, remote.GetRootStart())
+func relativePath(file string, remote config.RemoteConfig) (string, error) {
+	root := strings.TrimRight(remote.GetRootStart(), "/") + "/"
+	rel, ok := strings.CutPrefix(file, root)
+	if !ok || !filepath.IsLocal(rel) || filepath.Clean(rel) != rel || strings.ContainsAny(rel, "\\\r\n") {
+		return "", fmt.Errorf("invalid media path under root_start %q", root)
 	}
-	remainder := strings.TrimPrefix(filePath, remote.GetRootStart())
+	return rel, nil
+}
+
+func BuildURL(filePath string, remote config.RemoteConfig) (string, error) {
+	rel, err := relativePath(filePath, remote)
+	if err != nil {
+		return "", err
+	}
 	base := strings.TrimRight(remote.GetStrmURL(), "/")
-	return base + remainder, nil
+	if base == "" {
+		return "", fmt.Errorf("empty strm_url")
+	}
+	return base + "/" + rel, nil
 }
 
 func BuildPath(item jellyfin.MediaItem, localPath string, remote config.RemoteConfig, resolutionSuffix string) (string, error) {
-	if !strings.HasPrefix(item.FilePath, remote.GetRootStart()) {
-		return "", fmt.Errorf("file path %q does not start with root_start %q", item.FilePath, remote.GetRootStart())
+	relative, err := relativePath(item.FilePath, remote)
+	if err != nil {
+		return "", err
 	}
-
-	relative := strings.TrimPrefix(item.FilePath, remote.GetRootStart())
-	relative = strings.TrimPrefix(relative, "/")
-
 	parts := strings.Split(relative, "/")
 	if len(parts) < 2 {
 		return "", fmt.Errorf("unexpected path structure: %q", relative)
