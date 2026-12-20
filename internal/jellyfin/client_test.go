@@ -40,3 +40,30 @@ func TestPagedInventory(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionMembersAreScanned(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := r.URL.Query()
+		if q.Get("includeItemTypes") == "Series" {
+			fmt.Fprint(w, `{"Items":[],"TotalRecordCount":0}`)
+			return
+		}
+		if q.Get("collapseBoxSetItems") != "false" {
+			t.Error("Jellyfin would collapse movies into collections")
+		}
+		switch q.Get("startIndex") {
+		case "0":
+			fmt.Fprint(w, `{"Items":[{"Id":"box","Type":"BoxSet","Name":"Beethoven","IsFolder":true,"Path":"/config/collections/Beethoven"}],"TotalRecordCount":2}`)
+		case "1":
+			fmt.Fprint(w, `{"Items":[{"Id":"movie","Type":"Movie","Name":"Beethoven","Path":"/media/Movies/Beethoven.mkv"}],"TotalRecordCount":2}`)
+		default:
+			t.Error("unexpected page")
+		}
+	}))
+	defer srv.Close()
+	items, err := NewClient(srv.URL, "key").GetLeafItems(t.Context(), "movies")
+	if err != nil || len(items) != 1 || items[0].JellyfinID != "movie" {
+		t.Fatalf("items %+v, error %v", items, err)
+	}
+}

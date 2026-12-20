@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -81,7 +82,9 @@ func (c *Client) pages(ctx context.Context, library string, kinds []api.BaseItem
 	seen := make(map[string]bool)
 	total := -1
 	for offset := 0; ; {
+		// Jellyfin can replace movies with BoxSet folders even with a Movie filter.
 		result, _, err := c.inner.ItemsAPI.GetItems(ctx).ParentId(library).Recursive(true).
+			CollapseBoxSetItems(false).
 			IncludeItemTypes(kinds).Fields(fields).EnableTotalRecordCount(true).StartIndex(int32(offset)).Limit(500).Execute()
 		if err != nil {
 			return fmt.Errorf("GetItems(%s, offset %d): %w", library, offset, err)
@@ -104,7 +107,10 @@ func (c *Client) pages(ctx context.Context, library string, kinds []api.BaseItem
 				return fmt.Errorf("missing or repeated item ID in %s at offset %d", library, offset)
 			}
 			seen[id] = true
-			visit(item)
+			// Advance by the raw page length even if the server ignores the filter.
+			if slices.Contains(kinds, item.GetType()) {
+				visit(item)
+			}
 		}
 		offset += len(items)
 		if offset == total {
