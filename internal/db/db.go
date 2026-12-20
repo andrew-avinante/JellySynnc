@@ -110,3 +110,23 @@ func FinalizeSyncRun(db *sqlx.DB, id string, status string, added, removed int, 
 	`, status, added, removed, errMsg, id)
 	return err
 }
+
+// ConsolidateSyncedItems keeps the oldest record for each exact tracking
+// identity. Rank and delete in one statement so a retry sees a consistent set.
+func ConsolidateSyncedItems(database *sqlx.DB) (int64, error) {
+	result, err := database.Exec(`
+		DELETE FROM synced_items WHERE id IN (
+			SELECT id FROM (
+				SELECT id, ROW_NUMBER() OVER (
+					PARTITION BY strm_path, remote_id, jellyfin_item_id, provider_ids,
+						resolution, encoding, media_type, content_hash
+					ORDER BY created_at, id
+				) AS position
+				FROM synced_items
+			) WHERE position > 1
+		)`)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

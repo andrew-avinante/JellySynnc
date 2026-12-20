@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -49,7 +50,12 @@ func New(cfg *config.Config, db *sqlx.DB) *Syncer {
 // removes .strm files whose source items have disappeared from their remote.
 // A sync-run record is inserted at the start and finalised (with status and counts)
 // on return, even when an error occurs.
-func (s *Syncer) Run(ctx context.Context) (retErr error) {
+func (s *Syncer) Run(ctx context.Context) error {
+	return s.RunWithReport(ctx, nil)
+}
+
+// RunWithReport optionally writes the conflicts detected in the scanned inventory.
+func (s *Syncer) RunWithReport(ctx context.Context, out io.Writer) (retErr error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.debug = newDebugCollector(s.cfg.GetDebugTitles())
@@ -86,6 +92,17 @@ func (s *Syncer) Run(ctx context.Context) (retErr error) {
 	retErr = errors.Join(scanErr, err, ctx.Err())
 	if retErr == nil {
 		itemsRemoved, retErr = s.removeMissing(syncedItems, state, presence)
+	}
+
+	if retErr == nil {
+		report := state.report(groups)
+		report.RowsConsolidated, err = db.ConsolidateSyncedItems(s.db)
+		if err != nil {
+			return fmt.Errorf("consolidating duplicate tracking rows: %w", err)
+		}
+		if err := report.write(out); err != nil {
+			return fmt.Errorf("writing reconciliation report: %w", err)
+		}
 	}
 
 	if err := s.debug.write(s.cfg.GetDebugOutputPath(), targetIndex, multiResolution); err != nil {
