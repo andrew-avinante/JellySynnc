@@ -19,6 +19,18 @@ Use dedicated output directories. An existing file with the same stream URL can 
 
 SQLite migrations run automatically. Existing rows gain a content hash when their URL is verified. JellySynnc refuses to overwrite unrelated files or delete unverified legacy pointers. If a remote scan fails, new items from healthy libraries can still sync, but existing streams stay in place and the run reports an error. A failed target scan stops the run before writes.
 
+### Reviewing duplicate streams
+
+After a successful sync JellySynnc consolidates exact duplicate tracking rows, keeping the oldest record. The path, remote, item ID, provider metadata, media type, resolution, encoding and content hash must all agree. This cleanup affects SQLite only.
+
+To save a JSON report while running a normal sync, run this command.
+
+```bash
+JellySynnc --config config.yaml sync --report > reconciliation.json
+```
+
+The report lists the number of redundant rows removed during final cleanup, groups of local files containing identical stream URLs, and media variants matched to different URLs. It uses local paths and omits the URLs themselves. Review the listed files before removing any copies. The summary also appears in the sync log.
+
 ## Features
 
 - **No file copying**: `.strm` files are tiny text files; Jellyfin streams the actual content from the remote

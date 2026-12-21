@@ -12,6 +12,7 @@ var syncCmd = &cobra.Command{
 }
 
 func init() {
+	syncCmd.Flags().Bool("report", false, "write a JSON reconciliation report to stdout after sync")
 	rootCmd.AddCommand(syncCmd)
 }
 
@@ -22,5 +23,13 @@ func runSync(cmd *cobra.Command, args []string) error {
 	}
 	defer database.Close()
 
-	return syncer.New(cfg, database).Run(cmd.Context())
+	s := syncer.New(cfg, database)
+	report, err := cmd.Flags().GetBool("report")
+	if err != nil {
+		return err
+	}
+	if report {
+		return s.RunWithReport(cmd.Context(), cmd.OutOrStdout())
+	}
+	return s.Run(cmd.Context())
 }

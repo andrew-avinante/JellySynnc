@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/andrew-avinante/JellySynnc/internal/db"
@@ -17,6 +19,8 @@ import (
 )
 
 type inventory struct {
+	fileHashes map[string]string
+	groupPaths map[int][]string
 	byGroup    map[int]db.SyncedItem
 	used       stringSet
 	blocked    map[int]bool
@@ -36,6 +40,7 @@ type sourceKey struct{ remote, id, res string }
 
 func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem, presence remoteIndex) (*inventory, error) {
 	state := &inventory{
+		fileHashes: make(map[string]string), groupPaths: make(map[int][]string),
 		byGroup:    make(map[int]db.SyncedItem),
 		used:       newStringSet(),
 		blocked:    make(map[int]bool),
@@ -100,7 +105,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem, presence 
 			// A stale claimant must never delete a shared file.
 			state.used.add(row.ID)
 		}
-		slog.Warn("multiple database rows claim stream", "path", path, "rows", len(claims))
+		slog.Debug("multiple database rows claim stream", "path", path, "rows", len(claims))
 	}
 	// Scan even when Jellyfin already indexes these streams. A rebuilt DB
 	// needs ownership records before the target coverage check can skip them.
@@ -127,7 +132,13 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem, presence 
 				return err
 			}
 			content := strings.TrimSpace(string(data))
+			if stream, parseErr := url.Parse(content); parseErr == nil && stream.Host != "" && stream.Scheme != "" {
+				state.fileHashes[path] = digest(content)
+			}
 			i, matched := index[content]
+			if matched && i >= 0 && !slices.Contains(state.groupPaths[i], path) {
+				state.groupPaths[i] = append(state.groupPaths[i], path)
+			}
 			claims := state.claims[path]
 			tracked := len(claims) > 0
 			var row db.SyncedItem
@@ -164,7 +175,7 @@ func (s *Syncer) reconcile(groups [][]candidate, rows []db.SyncedItem, presence 
 				}
 				if existing, ok := state.byGroup[i]; ok && existing.StrmPath != path {
 					state.blocked[i] = true
-					slog.Warn("multiple existing streams for one item; leaving untouched", "path", path)
+					slog.Debug("multiple existing streams for one item", "path", path)
 					return nil
 				}
 				state.owners[path] = i
