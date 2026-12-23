@@ -1,0 +1,18 @@
+services:
+  jellysynnc:
+    image: ghcr.io/andrew-avinante/jellysynnc:${JELLYSYNNC_VERSION:-latest}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    stop_grace_period: 1m
+    environment:
+      TZ: ${TZ:-UTC}
+      JELLYSYNNC_POLL_INTERVAL: ${JELLYSYNNC_POLL_INTERVAL:-}
+    volumes:
+      - type: bind
+        source: ./config.yaml
+        target: /config/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./data:/var/lib/JellySynnc
+      - ./strm:/media/strm

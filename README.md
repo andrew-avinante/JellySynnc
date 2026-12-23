@@ -46,9 +46,11 @@ The report lists the number of redundant rows removed during final cleanup, grou
 
 ## Installation
 
+See [Docker Compose](#docker-compose) for container deployment.
+
 ### From source
 
-Requires Go 1.21+.
+Requires Go 1.25+.
 
 ```bash
 go install github.com/andrew-avinante/JellySynnc@latest
@@ -75,9 +77,21 @@ JellySynnc --config config.yaml listen   # sync on start, then poll on interval
 |---|---|
 | `--config` | Path to config YAML (required) |
 
+### Scheduled sync
+
+`listen` validates the schedule, syncs immediately, then starts the scheduler. It skips ticks while a sync is running and logs failures so the next run can proceed. SIGINT or SIGTERM cancels active work and waits for it to finish before closing SQLite.
+
+```bash
+JellySynnc --config config.yaml listen --schedule '30m'
+JellySynnc --config config.yaml listen --schedule '*/15 * * * *'
+JellySynnc --config config.yaml listen --schedule 'CRON_TZ=Europe/London 0 3 * * *'
+```
+
+The first setting provided wins, in this order: `--schedule`, `JELLYSYNNC_POLL_INTERVAL`, YAML `poll_interval`, then the default `15m`. Use a positive duration in whole seconds, a descriptor such as `@every 30m` or `@hourly`, or a five-field cron expression (minute, hour, day of month, month, day of week). Quote cron expressions in YAML. Calendar schedules use the process timezone unless you specify `CRON_TZ`.
+
 ## Configuration
 
-JellySynnc is configured via a YAML file. All fields can also be set via environment variables prefixed with `JellySynnc_` (e.g. `JellySynnc_DB_PATH`).
+JellySynnc is configured via a YAML file. Use `JELLYSYNNC_DB_PATH` or `JELLYSYNNC_POLL_INTERVAL` to override the database path or schedule.
 
 ### Example `config.yaml`
 
@@ -144,7 +158,7 @@ tie_breaker_fields:
 | `target.url` | string | required | Local Jellyfin base URL |
 | `target.api_key` | string | required | Local Jellyfin API key |
 | `db_path` | string | `JellySynnc.db` | SQLite database file path |
-| `poll_interval` | duration | `15m` | Polling interval for `listen` mode |
+| `poll_interval` | string | `15m` | Duration or cron schedule for `listen` mode |
 | `remotes[].id` | string | required | Unique identifier for this remote |
 | `remotes[].api_url` | string | required | Jellyfin API endpoint for the remote |
 | `remotes[].strm_url` | string | required | Base URL written inside `.strm` files |
@@ -158,38 +172,49 @@ tie_breaker_fields:
 
 Dashboard > Administration > API Keys > + (add key)
 
-## Running as a systemd service
+## Docker Compose
 
-Create `/etc/systemd/system/JellySynnc.service`:
-
-```ini
-[Unit]
-Description=JellySynnc Jellyfin sync daemon
-After=network.target
-
-[Service]
-Type=simple
-User=jellyfin
-ExecStart=/usr/local/bin/JellySynnc --config /etc/JellySynnc/config.yaml listen
-Restart=on-failure
-RestartSec=10s
-
-# Optional: write structured logs to journald
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=JellySynnc
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Then enable and start:
+Use `compose.yaml` and `config.example.yaml` from this repository. For a new installation, prepare the files as the user who will own the database and stream files.
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now JellySynnc
-sudo journalctl -u JellySynnc -f
+cp -n config.example.yaml config.yaml
+chmod 600 config.yaml
+mkdir -p data strm
 ```
+
+Edit `config.yaml` before starting. Set API keys and replace `localhost` with a Jellyfin address reachable from the container, such as a LAN address or a service name on a shared Docker network. Each `strm_url` must be reachable from Jellyfin itself.
+
+- Compose mounts `config.yaml` read-only. Keep `db_path` under `/var/lib/JellySynnc` (host `./data`).
+- Set each `local_path` under `/media/strm` (host `./strm`). Give Jellyfin read access to those files. They contain API keys.
+- Set `PUID` and `PGID` in `.env` to the numeric user and group IDs with read access to the config and write access to both directories. Both default to `1000`.
+- Set `TZ=Europe/London` in `.env` to change the default UTC timezone. Optionally set `JELLYSYNNC_POLL_INTERVAL="0 3 * * *"` there to override YAML.
+
+**Migrating an existing installation?** Stop and disable the old service first (`sudo systemctl disable --now JellySynnc` for the previous unit). Back up the database directory and config. Adjust the bind mounts to reuse your existing data and stream directories, preserving the paths recorded in SQLite. Run only one scheduler per database.
+
+### Start and update
+
+Once an image has been published, run these commands for the first start and for upgrades.
+
+```bash
+docker compose pull
+docker compose up -d
+docker compose logs -f jellysynnc
+```
+
+Use `docker compose down` to stop. To pin a release or roll back, set `JELLYSYNNC_VERSION` in `.env` to a published image tag including its leading `v`, then repeat the pull and start commands. Back up SQLite before upgrades and check migration compatibility before downgrading.
+
+To build from a checkout before the first image release, run the following after configuring the mounts.
+
+```bash
+docker build -t ghcr.io/andrew-avinante/jellysynnc:local .
+JELLYSYNNC_VERSION=local docker compose up -d --pull never
+```
+
+### Publishing images
+
+Publishing a GitHub release runs the [release workflow](.github/workflows/release.yml). It uploads the standalone binaries and publishes a Linux AMD64/ARM64 image to `ghcr.io/andrew-avinante/jellysynnc` with the release tag. Stable releases also update `latest`. Prereleases get only the version tag. Earlier releases are not backfilled.
+
+The workflow uses the repository token with package write permission. After the first publication, check the package settings on GitHub and make the package public for anonymous pulls.
 
 ## How `.strm` files work
 
