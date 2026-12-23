@@ -5,22 +5,60 @@ import (
 	"fmt"
 	"log/slog"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	syncer "github.com/andrew-avinante/JellySynnc/internal/sync"
-	"github.com/go-co-op/gocron/v2"
+	"github.com/robfig/cron/v3"
 	"github.com/spf13/cobra"
 )
 
 var listenCmd = &cobra.Command{
 	Use:   "listen",
-	Short: "Run sync on startup then poll on interval",
+	Short: "Sync at startup and on a recurring schedule",
+	Args:  cobra.NoArgs,
 	RunE:  runListen,
 }
 
 func init() {
+	listenCmd.Flags().String("schedule", "", "override poll_interval with a duration or five-field cron schedule")
 	rootCmd.AddCommand(listenCmd)
+}
+
+func parseSchedule(spec string) (cron.Schedule, error) {
+	spec = strings.TrimSpace(spec)
+	// Validate the timezone prefix before passing it to the cron parser.
+	body := spec
+	if strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=") {
+		prefix, rest, ok := strings.Cut(spec, " ")
+		if !ok || strings.HasSuffix(prefix, "=") {
+			return nil, fmt.Errorf("expected a timezone and schedule")
+		}
+		body = strings.TrimSpace(rest)
+	}
+	// cron.Every silently rounds intervals to whole seconds.
+	if strings.HasPrefix(body, "@every ") || !strings.ContainsAny(spec, " \t@") {
+		interval, err := time.ParseDuration(strings.TrimPrefix(body, "@every "))
+		if err != nil || interval < time.Second || interval%time.Second != 0 {
+			return nil, fmt.Errorf("expected a positive whole-second duration or cron schedule")
+		}
+		if spec == body {
+			return cron.Every(interval), nil
+		}
+	}
+	return cron.ParseStandard(spec)
+}
+
+func listenSchedule(cmd *cobra.Command, spec string) (cron.Schedule, error) {
+	if flag := cmd.Flags().Lookup("schedule"); flag != nil && flag.Changed {
+		spec = flag.Value.String()
+	}
+	schedule, err := parseSchedule(spec)
+	if err != nil {
+		return nil, fmt.Errorf("invalid schedule %q: %w", spec, err)
+	}
+	return schedule, nil
 }
 
 func runListen(cmd *cobra.Command, args []string) error {
@@ -30,39 +68,35 @@ func runListen(cmd *cobra.Command, args []string) error {
 	}
 	defer database.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	schedule, err := listenSchedule(cmd, cfg.GetPollInterval())
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
 	s := syncer.New(cfg, database)
-
-	if err := s.Run(ctx); err != nil {
-		slog.Error("initial sync failed", "err", err)
-	}
-
-	pollInterval, err := time.ParseDuration(cfg.GetPollInterval())
-	if err != nil {
-		return fmt.Errorf("parsing poll_interval %q: %w", cfg.GetPollInterval(), err)
-	}
-
-	scheduler, err := gocron.NewScheduler()
-	if err != nil {
-		return fmt.Errorf("creating scheduler: %w", err)
-	}
-
-	if _, err := scheduler.NewJob(
-		gocron.DurationJob(pollInterval),
-		gocron.NewTask(func() {
-			if err := s.Run(ctx); err != nil {
-				slog.Error("scheduled sync failed", "err", err)
-			}
-		}),
-	); err != nil {
-		return fmt.Errorf("scheduling sync job: %w", err)
-	}
-
-	scheduler.Start()
-	defer scheduler.Shutdown()
-
-	<-ctx.Done()
+	listen(ctx, schedule, s.Run)
 	return nil
+}
+
+func listen(ctx context.Context, schedule cron.Schedule, sync func(context.Context) error) {
+	job := cron.FuncJob(func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := sync(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("sync failed", "err", err)
+		}
+	})
+	job.Run()
+	if ctx.Err() != nil {
+		return
+	}
+
+	scheduler := cron.New(cron.WithChain(cron.SkipIfStillRunning(cron.DefaultLogger)))
+	scheduler.Schedule(schedule, job)
+	scheduler.Start()
+	<-ctx.Done()
+	<-scheduler.Stop().Done()
 }
